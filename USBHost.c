@@ -8,6 +8,26 @@ SBIT(LED, 0x90, 6);
 
 typedef const unsigned char __code *PUINT8C;
 
+// Printer streaming configuration
+#define PRINTER_CHUNK_SIZE 64      // Maximum bytes per USB transfer
+#define PRINTER_MAX_RETRIES 3      // Maximum retries for failed transfers
+#define PRINTER_NAK_TIMEOUT 1000   // Timeout for NAK responses
+
+// Printer device state
+typedef struct {
+    unsigned char isConnected;
+    unsigned char endpoint;
+    unsigned char interface;
+    unsigned char maxPacketSize;
+    unsigned char toggle;  // Data toggle bit
+} PrinterDevice;
+
+__xdata PrinterDevice printerDev = {0, 0, 0, 64, 0};
+
+// Buffer for streaming large data
+__xdata unsigned char streamBuffer[PRINTER_CHUNK_SIZE];
+
+// Temporary test label - replace with actual label data when needed
 __code unsigned char BinaryLabel[] = {'P', 'R', 'I', 'N', 'T', ' ', '1', ',', '1', '\n', 0};
 __code unsigned char GetDeviceDescriptorRequest[] = {USB_REQ_TYP_IN, USB_GET_DESCRIPTOR, 0, USB_DESCR_TYP_DEVICE, 0, 0, sizeof(USB_DEV_DESCR), 0};
 __code unsigned char GetConfigurationDescriptorRequest[] = {USB_REQ_TYP_IN, USB_GET_DESCRIPTOR, 0, USB_DESCR_TYP_CONFIG, 0, 0, sizeof(USB_DEV_DESCR), 0};
@@ -289,18 +309,132 @@ void fillTxBuffer(PUINT8C data, unsigned char len) {
     DEBUG_OUT("fillTxBuffer done\n", len);
 }
 
-unsigned char printLabel() {
+// Send a chunk of data to the printer with proper error handling
+unsigned char sendPrinterChunk(unsigned char __xdata *data, unsigned char len) {
     unsigned char s;
-    fillTxBuffer(BinaryLabel, sizeof(BinaryLabel));
-    UH_TX_LEN = sizeof(BinaryLabel);
-    s = hostTransfer(USB_PID_OUT << 4 | 0x02, bUH_R_TOG, 10000);
-    if (s == ERR_SUCCESS) {
-        sendProtocolMSG(0xFA, 0, 0x00, 0x00, 0x00, 0x88);
+    unsigned char retries = 0;
+    
+    // Copy data to TX buffer
+    unsigned char i;
+    for (i = 0; i < len; i++) {
+        TxBuffer[i] = data[i];
     }
+    UH_TX_LEN = len;
+    
+    // Try sending with retries
+    while (retries < PRINTER_MAX_RETRIES) {
+        s = hostTransfer(USB_PID_OUT << 4 | printerDev.endpoint, printerDev.toggle ? bUH_T_TOG : 0, PRINTER_NAK_TIMEOUT);
+        
+        if (s == ERR_SUCCESS) {
+            // Toggle the data toggle bit for next transfer
+            printerDev.toggle = !printerDev.toggle;
+            return ERR_SUCCESS;
+        }
+        
+        // Handle NAK by retrying
+        if ((s & 0x0F) == USB_PID_NAK) {
+            delayUs(100);  // Small delay before retry
+            retries++;
+            continue;
+        }
+        
+        // Other errors, break out
+        break;
+    }
+    
+    return s;
+}
 
-    if (s != ERR_SUCCESS) {
-        sendProtocolMSG(0xFB, 0, 0x00, 0x00, 0x00, 0x99);
+// Stream large data to printer in chunks
+unsigned char streamDataToPrinter(unsigned char __code *data, unsigned short totalLen) {
+    unsigned short sent = 0;
+    unsigned char chunkSize;
+    unsigned char s;
+    unsigned char i;
+    
+    // Send start message
+    sendProtocolMSG(0xF0, 0, (totalLen >> 8), (totalLen & 0xFF), 0x00, 0x00);
+    
+    while (sent < totalLen) {
+        // Calculate chunk size
+        chunkSize = (totalLen - sent) > PRINTER_CHUNK_SIZE ? PRINTER_CHUNK_SIZE : (totalLen - sent);
+        
+        // Copy chunk to buffer
+        for (i = 0; i < chunkSize; i++) {
+            streamBuffer[i] = data[sent + i];
+        }
+        
+        // Send chunk
+        s = sendPrinterChunk(streamBuffer, chunkSize);
+        
+        if (s != ERR_SUCCESS) {
+            // Send error message with position where it failed
+            sendProtocolMSG(0xFB, 0, (sent >> 8), (sent & 0xFF), s, 0x99);
+            return s;
+        }
+        
+        sent += chunkSize;
+        
+        // Send progress update every 256 bytes
+        if ((sent & 0xFF) == 0) {
+            sendProtocolMSG(0xF1, 0, (sent >> 8), (sent & 0xFF), 0x00, 0x00);
+        }
     }
+    
+    // Send completion message
+    sendProtocolMSG(0xFA, 0, (sent >> 8), (sent & 0xFF), 0x00, 0x88);
+    return ERR_SUCCESS;
+}
+
+// Main print function that handles both small and large data
+unsigned char printLabel() {
+    if (!printerDev.isConnected) {
+        sendProtocolMSG(0xFC, 0, 0x00, 0x00, 0x00, 0x01);  // No printer connected
+        return ERR_USB_DISCON;
+    }
+    
+    // For now, use the test label
+    return streamDataToPrinter(BinaryLabel, sizeof(BinaryLabel) - 1);  // -1 to exclude null terminator
+}
+
+// Print large data from external buffer (called from UART or other interface)
+unsigned char printLargeData(unsigned char __xdata *data, unsigned short len) {
+    unsigned short sent = 0;
+    unsigned char chunkSize;
+    unsigned char s;
+    
+    if (!printerDev.isConnected) {
+        sendProtocolMSG(0xFC, 0, 0x00, 0x00, 0x00, 0x01);  // No printer connected
+        return ERR_USB_DISCON;
+    }
+    
+    // Send start message
+    sendProtocolMSG(0xF0, 0, (len >> 8), (len & 0xFF), 0x00, 0x00);
+    
+    while (sent < len) {
+        // Calculate chunk size
+        chunkSize = (len - sent) > PRINTER_CHUNK_SIZE ? PRINTER_CHUNK_SIZE : (len - sent);
+        
+        // Send chunk directly from source buffer
+        s = sendPrinterChunk(data + sent, chunkSize);
+        
+        if (s != ERR_SUCCESS) {
+            // Send error message with position where it failed
+            sendProtocolMSG(0xFB, 0, (sent >> 8), (sent & 0xFF), s, 0x99);
+            return s;
+        }
+        
+        sent += chunkSize;
+        
+        // Send progress update every 256 bytes
+        if ((sent & 0xFF) == 0) {
+            sendProtocolMSG(0xF1, 0, (sent >> 8), (sent & 0xFF), 0x00, 0x00);
+        }
+    }
+    
+    // Send completion message
+    sendProtocolMSG(0xFA, 0, (sent >> 8), (sent & 0xFF), 0x00, 0x88);
+    return ERR_SUCCESS;
 }
 
 unsigned char getDeviceDescriptor() {
@@ -482,6 +616,15 @@ void resetHubDevices(unsigned char hubindex) {
             HIDdevice[hiddevice].endPoint = 0;
             HIDdevice[hiddevice].type = 0;
         }
+    }
+    // Reset printer device if it was on this hub
+    if (printerDev.isConnected) {
+        printerDev.isConnected = 0;
+        printerDev.endpoint = 0;
+        printerDev.interface = 0;
+        printerDev.maxPacketSize = 64;
+        printerDev.toggle = 0;
+        DEBUG_OUT("Printer device disconnected\n");
     }
 }
 
@@ -797,6 +940,25 @@ unsigned char initializeRootHubConnection(unsigned char rootHubIndex) {
                                             HIDdevice[hiddevice].rootHub = rootHubIndex;
                                             DEBUG_OUT("Got endpoint for the HIDdevice 0x%02x\n", HIDdevice[hiddevice].endPoint);
                                             getHIDDeviceReport(hiddevice);
+                                        }
+                                    }
+                                    // Check for printer class
+                                    else if (currentInterface->bInterfaceClass == USB_DEV_CLASS_PRINTER) {
+                                        PXUSB_ENDP_DESCR d = (PXUSB_ENDP_DESCR)desc;
+                                        // Printers typically use OUT endpoints for data
+                                        if (!(d->bEndpointAddress & 0x80)) {
+                                            printerDev.endpoint = d->bEndpointAddress & 0x0F;
+                                            printerDev.interface = currentInterface->bInterfaceNumber;
+                                            printerDev.maxPacketSize = d->wMaxPacketSizeL | (d->wMaxPacketSizeH << 8);
+                                            if (printerDev.maxPacketSize > PRINTER_CHUNK_SIZE) {
+                                                printerDev.maxPacketSize = PRINTER_CHUNK_SIZE;
+                                            }
+                                            printerDev.isConnected = 1;
+                                            printerDev.toggle = 0;
+                                            DEBUG_OUT("Printer device found on endpoint 0x%02x, max packet size: %d\n", 
+                                                     printerDev.endpoint, printerDev.maxPacketSize);
+                                            sendProtocolMSG(0xFD, 0, printerDev.endpoint, printerDev.interface, 
+                                                          printerDev.maxPacketSize, 0x00);
                                         }
                                     }
                                     break;
