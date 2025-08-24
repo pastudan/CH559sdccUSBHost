@@ -97,6 +97,7 @@ typedef struct _UsbDevice {
 void resetRootHub(unsigned char i);
 void initUSB_Host();
 unsigned char printLabel();
+unsigned char printLargeData(unsigned char __xdata *data, unsigned short len);
 unsigned char checkRootHubConnections();
 
 void resetHubDevices(unsigned char hubindex);
